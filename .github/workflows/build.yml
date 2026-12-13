@@ -1,0 +1,28 @@
+name: Build APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Unpack project from bundle.txt
+        run: |
+          awk '/^=== /{ if (f) close(f); f=substr($0,5); d=f; if (sub(/\/[^\/]*$/,"",d)) system("mkdir -p \"" d "\""); next } f { print > f }' bundle.txt
+          find app -type f
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DoubleTapLock-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          
