@@ -41,6 +41,14 @@ android {
 === app/src/main/AndroidManifest.xml
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.HOME" />
+        </intent>
+    </queries>
+
     <application
         android:label="@string/app_name"
         android:icon="@android:drawable/sym_def_app_icon"
@@ -65,141 +73,173 @@ android {
                 android:name="android.accessibilityservice"
                 android:resource="@xml/accessibility_config" />
         </service>
-
-        <receiver
-            android:name=".LockWidget"
-            android:exported="true"
-            android:label="@string/app_name">
-            <intent-filter>
-                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-            </intent-filter>
-            <meta-data
-                android:name="android.appwidget.provider"
-                android:resource="@xml/widget_info" />
-        </receiver>
     </application>
 </manifest>
 === app/src/main/java/com/example/doubletaplock/LockService.kt
 package com.example.doubletaplock
 
 import android.accessibilityservice.AccessibilityService
+import android.app.KeyguardManager
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.PixelFormat
+import android.os.SystemClock
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 
 class LockService : AccessibilityService() {
-    override fun onServiceConnected() { instance = this }
-    override fun onUnbind(intent: Intent?): Boolean { instance = null; return super.onUnbind(intent) }
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
-    override fun onInterrupt() {}
 
-    companion object { var instance: LockService? = null }
-}
-=== app/src/main/java/com/example/doubletaplock/LockWidget.kt
-package com.example.doubletaplock
+    private var overlay: View? = null
+    private var current = ""
+    private var homes: Set<String> = emptySet()
+    private var last = 0L
 
-import android.accessibilityservice.AccessibilityService
-import android.app.PendingIntent
-import android.appwidget.AppWidgetManager
-import android.appwidget.AppWidgetProvider
-import android.content.Context
-import android.content.Intent
-import android.os.SystemClock
-import android.widget.RemoteViews
-import android.widget.Toast
-
-class LockWidget : AppWidgetProvider() {
-
-    override fun onUpdate(c: Context, m: AppWidgetManager, ids: IntArray) {
-        val pi = PendingIntent.getBroadcast(
-            c, 0, Intent(c, LockWidget::class.java).setAction(TAP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val views = RemoteViews(c.packageName, R.layout.widget)
-        views.setOnClickPendingIntent(R.id.root, pi)
-        ids.forEach { m.updateAppWidget(it, views) }
+    override fun onServiceConnected() {
+        instance = this
+        val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        homes = packageManager.queryIntentActivities(i, PackageManager.MATCH_DEFAULT_ONLY)
+            .map { it.activityInfo.packageName }.toSet()
+        addOverlay()
     }
 
-    override fun onReceive(c: Context, i: Intent) {
-        super.onReceive(c, i)
-        if (i.action != TAP) return
+    private fun addOverlay() {
+        if (overlay != null) return
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val service = this@LockService
+        val v = object : View(service) {
+            override fun onTouchEvent(ev: MotionEvent): Boolean {
+                if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE) service.onTap()
+                return false
+            }
+        }
+        val lp = WindowManager.LayoutParams(
+            1, 1,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+            PixelFormat.TRANSLUCENT
+        )
+        lp.gravity = Gravity.TOP or Gravity.START
+        wm.addView(v, lp)
+        overlay = v
+    }
+
+    private fun allowed(): Boolean {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        return km.isKeyguardLocked || current in homes
+    }
+
+    private fun onTap() {
+        val on = getSharedPreferences("p", Context.MODE_PRIVATE).getBoolean("on", true)
+        if (!on) return
         val now = SystemClock.elapsedRealtime()
-        if (now - last < 450) {
+        if (now - last < 320 && allowed()) {
             last = 0
-            val s = LockService.instance
-            if (s != null) s.performGlobalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)
-            else Toast.makeText(c, "Turn on Double Tap Lock in Accessibility settings", Toast.LENGTH_LONG).show()
-        } else last = now
+            performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+        } else {
+            last = now
+        }
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null || event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        val p = event.packageName?.toString() ?: return
+        if (p == packageName || p == "com.android.systemui") return
+        current = p
+    }
+
+    override fun onInterrupt() {}
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        try {
+            overlay?.let { (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(it) }
+        } catch (e: Exception) {
+        }
+        overlay = null
+        instance = null
+        return super.onUnbind(intent)
     }
 
     companion object {
-        const val TAP = "com.example.doubletaplock.TAP"
-        var last = 0L
+        var instance: LockService? = null
     }
 }
 === app/src/main/java/com/example/doubletaplock/MainActivity.kt
 package com.example.doubletaplock
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.Switch
 import android.widget.TextView
 
 class MainActivity : Activity() {
+
+    private lateinit var status: TextView
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val info = TextView(this).apply {
-            text = "1. Tap the button below and turn on Double Tap Lock.\n\n" +
-                "2. Long-press your home screen, add the Double Tap Lock widget, and stretch it over an empty page.\n\n" +
-                "3. Double tap the widget to lock your screen."
-            textSize = 18f
-            setPadding(48, 120, 48, 48)
+        val prefs = getSharedPreferences("p", Context.MODE_PRIVATE)
+        val pad = (24 * resources.displayMetrics.density).toInt()
+
+        val info = TextView(this)
+        info.text = "Double tap anywhere on the home screen or lock screen to lock your phone."
+        info.textSize = 18f
+
+        status = TextView(this)
+        status.textSize = 16f
+        status.setPadding(0, pad, 0, pad)
+
+        val sw = Switch(this)
+        sw.text = "Double tap to lock"
+        sw.textSize = 18f
+        sw.isChecked = prefs.getBoolean("on", true)
+        sw.setOnCheckedChangeListener { _, checked ->
+            prefs.edit().putBoolean("on", checked).apply()
         }
-        val btn = Button(this).apply {
-            text = "Open accessibility settings"
-            setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+
+        val btn = Button(this)
+        btn.text = "Open accessibility settings"
+        btn.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+
+        val root = LinearLayout(this)
+        root.orientation = LinearLayout.VERTICAL
+        root.setPadding(pad, pad * 3, pad, pad)
+        root.addView(info)
+        root.addView(status)
+        root.addView(sw)
+        root.addView(btn)
+        setContentView(root)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        status.text = if (LockService.instance != null) {
+            "Service is on. Go to your home screen and double tap."
+        } else {
+            "Turn on Double Tap Lock in Accessibility settings first."
         }
-        setContentView(LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(info)
-            addView(btn)
-        })
     }
 }
 === app/src/main/res/xml/accessibility_config.xml
 <?xml version="1.0" encoding="utf-8"?>
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
+    android:canRetrieveWindowContent="false"
     android:description="@string/svc_desc"
     android:notificationTimeout="100" />
-=== app/src/main/res/xml/widget_info.xml
-<?xml version="1.0" encoding="utf-8"?>
-<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
-    android:minWidth="110dp"
-    android:minHeight="110dp"
-    android:resizeMode="horizontal|vertical"
-    android:updatePeriodMillis="0"
-    android:initialLayout="@layout/widget"
-    android:widgetCategory="home_screen" />
-=== app/src/main/res/layout/widget.xml
-<?xml version="1.0" encoding="utf-8"?>
-<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:id="@+id/root"
-    android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:background="#33000000">
-    <TextView
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="center"
-        android:text="Double tap to lock"
-        android:textColor="#FFFFFF"
-        android:textSize="16sp" />
-</FrameLayout>
 === app/src/main/res/values/strings.xml
 <resources>
     <string name="app_name">Double Tap Lock</string>
-    <string name="svc_desc">Lets the Double Tap Lock widget lock your screen. It does not read anything on your screen.</string>
+    <string name="svc_desc">Locks your screen when you double tap on the home screen or lock screen. It does not read what is on your screen.</string>
 </resources>
